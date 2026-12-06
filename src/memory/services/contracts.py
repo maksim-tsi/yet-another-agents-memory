@@ -96,6 +96,13 @@ class MemoryResult(BaseModel):
     provenance: Provenance | None = None
 
 
+class L3EvidenceResult(MemoryResult):
+    """Opt-in REST projection of the text available for a scoped episode."""
+
+    evidence_text: str
+    evidence_kind: Literal["source", "source_prefix", "summary"]
+
+
 class ContextResponse(BaseModel):
     """Bounded context response for agent prompt injection."""
 

@@ -284,18 +284,31 @@ class PostgresAdapter(StorageAdapter):
         if "ttl_expires_at" not in data:
             data["ttl_expires_at"] = datetime.now(UTC) + timedelta(days=7)
 
-        # Prepare metadata and arrays
-        metadata = json.dumps(data.get("metadata", {}))
+        metadata = data.get("metadata", {})
         source_turn_ids = data.get("source_turn_ids", [])
+        replay = data.get("_ciar_idempotent_write") is True
+        if replay and (
+            not isinstance(metadata, dict)
+            or not metadata.get("ciar_replay_key")
+            or not metadata.get("ciar_replay_digest")
+        ):
+            raise StorageDataError("Missing CIAR replay identity or digest")
 
+        conflict = sql.SQL("")
+        if replay:
+            conflict = sql.SQL("""
+                ON CONFLICT (session_id, (metadata->>'ciar_replay_key'))
+                WHERE metadata ? 'ciar_replay_key' DO NOTHING
+            """)
         query = sql.SQL("""
-            INSERT INTO working_memory 
-            (session_id, fact_type, content, confidence, source_turn_ids, 
+            INSERT INTO working_memory
+            (session_id, fact_type, content, confidence, source_turn_ids,
              metadata, created_at, updated_at, ttl_expires_at,
              ciar_score, certainty, impact, recency_boost, age_decay)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            {}
             RETURNING id
-        """)
+        """).format(conflict)
 
         async with self.pool.connection() as conn, conn.cursor() as cur:  # type: ignore
             if self.lock_writes:
@@ -311,7 +324,7 @@ class PostgresAdapter(StorageAdapter):
                     data["content"],
                     data.get("confidence", 1.0),
                     source_turn_ids,
-                    metadata,
+                    json.dumps(metadata),
                     datetime.now(UTC),
                     datetime.now(UTC),
                     data["ttl_expires_at"],
@@ -323,12 +336,30 @@ class PostgresAdapter(StorageAdapter):
                 ),
             )
             result = await cur.fetchone()
-            # Explicit commit to persist insert; pool connections default to non-autocommit
-            await conn.commit()
-            if result:
-                record_id = str(result[0])
-            else:
+            if result is None and replay:
+                # This second statement sees the committed conflicting row at
+                # READ COMMITTED, including a concurrent insert just resolved above.
+                await cur.execute(
+                    """
+                    SELECT id, metadata->>'ciar_replay_digest',
+                           ttl_expires_at IS NULL OR ttl_expires_at > NOW()
+                    FROM working_memory
+                    WHERE session_id = %s AND metadata ? 'ciar_replay_key'
+                      AND metadata->>'ciar_replay_key' = %s
+                    FOR SHARE
+                    """,
+                    (data["session_id"], metadata["ciar_replay_key"]),
+                )
+                result = await cur.fetchone()
+                if result is None or not result[2]:
+                    raise StorageQueryError("CIAR replay row is unavailable or expired")
+                if result[1] != metadata["ciar_replay_digest"]:
+                    raise StorageDataError("Conflicting CIAR payload for an existing replay identity")
+            if result is None:
                 raise StorageQueryError("Failed to insert record")
+            # The existing row's values and TTL are unchanged on a safe replay.
+            record_id = str(result[0])
+            await conn.commit()
 
         logger.debug(f"Stored working_memory record: {record_id}")
         return record_id

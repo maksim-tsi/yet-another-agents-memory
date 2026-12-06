@@ -288,3 +288,24 @@ def test_build_config_from_env(monkeypatch):
     assert config.promotion_policy_mode == "fact_gate"
     assert config.contradiction_policy_mode == "suppress_superseded"
     assert config.model == "unit-model"
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [("qdrant-test-placeholder", "qdrant-test-placeholder"), ("", None), (None, None)],
+)
+def test_qdrant_adapter_config_passes_optional_api_key(monkeypatch, key, expected):
+    """The REST runtime must authenticate to a secured Qdrant when a key is set."""
+    monkeypatch.setenv("QDRANT_URL", "https://qdrant.test:443")
+    if key is None:
+        monkeypatch.delenv("QDRANT_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("QDRANT_API_KEY", key)
+    config = types.SimpleNamespace(l3_collection_name="yaam-test-episodes", l3_vector_size=4096)
+
+    assert agent_wrapper._qdrant_adapter_config(config) == {
+        "url": "https://qdrant.test:443",
+        "api_key": expected,
+        "collection_name": "yaam-test-episodes",
+        "vector_size": 4096,
+    }

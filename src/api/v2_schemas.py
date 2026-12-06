@@ -1,6 +1,6 @@
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class TurnCreateRequest(BaseModel):
@@ -37,6 +37,15 @@ class L3SemanticQueryRequest(BaseModel):
     filters: dict[str, Any] = Field(
         default_factory=dict, description="Optional filters like task_id"
     )
+    include_evidence: bool = Field(
+        default=False, description="Return bounded evidence for a concrete session and top_k up to 8"
+    )
+
+    @model_validator(mode="after")
+    def check_evidence_scope(self) -> "L3SemanticQueryRequest":
+        if self.include_evidence and (self.session_id.strip() in {"", "*"} or self.top_k > 8):
+            raise ValueError("include_evidence requires a concrete session and top_k <= 8")
+        return self
 
 
 class L4SemanticFinalizeRequest(BaseModel):
@@ -94,3 +103,52 @@ class TraceCorrelationCreateRequest(ScopeFields):
     error_summary: str | None = Field(default=None)
     trace_status: str = Field(default="unverified")
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+ReplayIdentifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")]
+
+
+class CiarReplayTurn(BaseModel):
+    """A source turn with the benchmark's original role, text and optional time."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    turn_id: ReplayIdentifier
+    role: Literal["user", "assistant", "system"]
+    content: str = Field(min_length=1, max_length=48000)
+    timestamp: str | None = Field(default=None, max_length=80)
+
+
+class CiarReplayBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: ReplayIdentifier
+    agent_id: ReplayIdentifier
+    batch_id: ReplayIdentifier
+    sequence: int = Field(ge=1, le=10000)
+    turns: list[CiarReplayTurn] = Field(min_length=1, max_length=80)
+
+    @model_validator(mode="after")
+    def validate_batch(self) -> "CiarReplayBatchRequest":
+        if len({turn.turn_id for turn in self.turns}) != len(self.turns):
+            raise ValueError("turn IDs must be unique within a replay batch")
+        if sum(len(turn.content.encode()) for turn in self.turns) > 48000:
+            raise ValueError("replay batch exceeds 48000 UTF-8 bytes")
+        return self
+
+
+class CiarReplayQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: ReplayIdentifier
+    agent_id: ReplayIdentifier
+    operation_id: ReplayIdentifier
+    query: str = Field(min_length=1, max_length=32768)
+    top_k: int = Field(default=8, ge=1, le=8)
+    condition: str | None = Field(default=None, min_length=1, max_length=300)
+
+    @model_validator(mode="after")
+    def validate_query_bytes(self) -> "CiarReplayQueryRequest":
+        if len(self.query.encode()) > 32768:
+            raise ValueError("replay query exceeds 32768 UTF-8 bytes")
+        return self

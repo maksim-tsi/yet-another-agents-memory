@@ -15,10 +15,12 @@ Key Features:
 
 import json
 import logging
+import re
 import time
 import warnings
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any
 
 from pydantic import ValidationError
@@ -35,6 +37,11 @@ from src.storage.metrics.timer import OperationTimer
 from src.storage.postgres_adapter import PostgresAdapter
 
 logger = logging.getLogger(__name__)
+CIAR_REPLAY_ID = re.compile(r"ciar-r7-[0-9a-f]{64}")
+
+
+def _is_replay_id(value: Any) -> bool:
+    return isinstance(value, str) and CIAR_REPLAY_ID.fullmatch(value) is not None
 
 
 class WorkingMemoryTier(BaseTier[Fact]):
@@ -192,10 +199,16 @@ class WorkingMemoryTier(BaseTier[Fact]):
                     f"(certainty={fact.certainty}, impact={fact.impact})"
                 )
 
-                # Store in PostgreSQL
-                await self.postgres.insert("working_memory", fact.to_db_dict())
+                row = fact.to_db_dict()
+                replay = "ciar_replay_key" in fact.metadata
+                if replay:
+                    row = self._replay_row(fact, row)
+                await self.postgres.insert("working_memory", row)
 
-                self._cache_fact(fact)
+                # Keyed versions are read back from PostgreSQL. Caching the
+                # caller's original fact could replace the persisted first write.
+                if not replay:
+                    self._cache_fact(fact)
                 logger.debug(f"Fact {fact.fact_id} stored successfully in L2")
 
                 latency_ms = (time.perf_counter() - start_time) * 1000
@@ -224,6 +237,84 @@ class WorkingMemoryTier(BaseTier[Fact]):
                 raise TierOperationError(f"Failed to store fact: {e}") from e
         raise AssertionError("Unreachable: store should return or raise.")
 
+    @staticmethod
+    def _replay_row(fact: Fact, row: dict[str, Any]) -> dict[str, Any]:
+        key = fact.metadata.get("ciar_replay_key")
+        if not _is_replay_id(key) or key != fact.fact_id or not fact.source_uri:
+            raise ValueError("CIAR replay requires a stable fact ID and source URI")
+
+        # Bind immutable extraction data. Access counters, derived scores,
+        # timestamps and decision annotations may change without writing again.
+        provenance = {
+            name: row[name]
+            for name in (
+                "fact_id", "source_uri", "source_type", "fact_category", "topic_segment_id",
+                "topic_label",
+            )
+        }
+        immutable = {
+            **provenance,
+            "session_id": fact.session_id,
+            "content": fact.content,
+            "fact_type": row["fact_type"],
+            "certainty": fact.certainty,
+            "impact": fact.impact,
+            "ciar_revision": fact.metadata.get("ciar_revision"),
+        }
+        payload = json.dumps(
+            immutable, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode()
+        metadata = {
+            **fact.metadata,
+            **provenance,
+            "ciar_replay_digest": sha256(payload).hexdigest(),
+        }
+        return {**row, "metadata": metadata, "_ciar_idempotent_write": True}
+
+    @staticmethod
+    def _fact_data(row: dict[str, Any], *, legacy_lookup: bool = False) -> dict[str, Any]:
+        data = dict(row)
+        metadata = data.get("metadata")
+        if isinstance(metadata, str):
+            metadata = json.loads(metadata)
+            data["metadata"] = metadata
+        if isinstance(metadata, dict):
+            key = metadata.get("ciar_replay_key")
+            if _is_replay_id(key) and metadata.get("fact_id") == key:
+                data.update({
+                    name: metadata[name]
+                    for name in (
+                        "fact_id", "source_uri", "source_type", "fact_category",
+                        "topic_segment_id", "topic_label",
+                    )
+                    if name in metadata
+                })
+            elif legacy_lookup and "fact_id" not in data and metadata.get("fact_id"):
+                data["fact_id"] = str(metadata["fact_id"])
+        if "fact_id" not in data and "id" in data:
+            data["fact_id"] = str(data["id"])
+        return data
+
+    async def _replay_lookup(self, fact_id: str, session_id: str | None) -> list[dict[str, Any]]:
+        # Scope is included in the upper API. Unscoped internal callers fail
+        # closed if a duplicated logical key ever exists in separate sessions.
+        return await self.postgres.execute(
+            """
+            SELECT * FROM working_memory
+            WHERE metadata ? 'ciar_replay_key' AND metadata->>'ciar_replay_key' = %s
+              AND (%s::text IS NULL OR session_id = %s)
+              AND (ttl_expires_at IS NULL OR ttl_expires_at > NOW())
+            LIMIT 2
+            """,
+            fact_id, session_id, session_id,
+        )
+
+    async def _fact_row_filter(self, fact_id: str) -> dict[str, Any] | None:
+        if not _is_replay_id(fact_id):
+            return {"fact_id": fact_id}
+        rows = await self._replay_lookup(fact_id, None)
+        return {"id": rows[0]["id"]} if len(rows) == 1 else None
+
     def _cache_fact(self, fact: Fact) -> None:
         """Keep a small recent fact buffer per session for fast retrieval."""
         cache = self._recent_cache.setdefault(fact.session_id, deque(maxlen=self.cache_limit))
@@ -233,7 +324,7 @@ class WorkingMemoryTier(BaseTier[Fact]):
         """Return recently stored facts for a session (in-process cache)."""
         return list(self._recent_cache.get(session_id, []))
 
-    async def retrieve(self, fact_id: str) -> Fact | None:
+    async def retrieve(self, fact_id: str, *, session_id: str | None = None) -> Fact | None:
         """
         Retrieve a fact by ID and update access tracking.
 
@@ -252,7 +343,12 @@ class WorkingMemoryTier(BaseTier[Fact]):
         async with OperationTimer(self.metrics, "l2_retrieve"):
             start_time = time.perf_counter()
             try:
-                if fact_id.isdigit():
+                replay = _is_replay_id(fact_id)
+                if replay:
+                    result = await self._replay_lookup(fact_id, session_id)
+                    if len(result) > 1:
+                        return None
+                elif fact_id.isdigit():
                     result = [await self.postgres.retrieve(fact_id)]
                 elif hasattr(self.postgres, "execute"):
                     result = await self.postgres.execute(
@@ -280,22 +376,9 @@ class WorkingMemoryTier(BaseTier[Fact]):
                     )
                     return None
 
-                # Convert to Fact model
-                fact_data = result[0]
-                # Parse metadata if it's a string
-                if isinstance(fact_data.get("metadata"), str):
-                    fact_data["metadata"] = json.loads(fact_data["metadata"])
-
-                # Backfill fact_id when underlying storage returns generic id
-                metadata_fact_id = (
-                    fact_data.get("metadata", {}).get("fact_id")
-                    if isinstance(fact_data.get("metadata"), dict)
-                    else None
-                )
-                if "fact_id" not in fact_data and metadata_fact_id:
-                    fact_data["fact_id"] = str(metadata_fact_id)
-                elif "fact_id" not in fact_data and "id" in fact_data:
-                    fact_data["fact_id"] = str(fact_data["id"])
+                fact_data = self._fact_data(result[0], legacy_lookup=True)
+                if session_id is not None and fact_data.get("session_id") != session_id:
+                    return None
                 if str(fact_data.get("fact_id")) != fact_id:
                     logger.debug(
                         "Fact lookup mismatch: requested=%s returned=%s",
@@ -306,8 +389,10 @@ class WorkingMemoryTier(BaseTier[Fact]):
 
                 fact = Fact(**fact_data)
 
-                # Update access tracking
-                await self._update_access_tracking(fact)
+                # An unscoped keyed lookup cannot mutate a fact's score before
+                # the caller checks the scope in its own access policy.
+                if not replay or session_id is not None:
+                    await self._update_access_tracking(fact, row_id=fact_data.get("id"))
 
                 logger.debug(
                     f"Retrieved fact {fact_id} (access_count={fact.access_count}, "
@@ -387,14 +472,7 @@ class WorkingMemoryTier(BaseTier[Fact]):
                 )
 
                 for row in results:
-                    if isinstance(row.get("metadata"), str):
-                        row["metadata"] = json.loads(row["metadata"])
-
-                    # Backfill fact_id when underlying storage returns generic id
-                    if "fact_id" not in row and "id" in row:
-                        row["fact_id"] = str(row["id"])
-
-                    fact = Fact(**row)
+                    fact = Fact(**self._fact_data(row))
 
                     # Some storage adapters omit CIAR components; ensure we don't
                     # filter out facts purely due to missing scores.
@@ -447,7 +525,7 @@ class WorkingMemoryTier(BaseTier[Fact]):
         """
         filters = {
             "session_id": session_id,
-            "min_ciar_score": min_ciar_score or self.ciar_threshold,
+            "min_ciar_score": self.ciar_threshold if min_ciar_score is None else min_ciar_score,
         }
         return await self.query(filters=filters, limit=limit)
 
@@ -533,15 +611,7 @@ class WorkingMemoryTier(BaseTier[Fact]):
                     fact_data.pop("rank", None)
                     fact_data.pop("content_tsv", None)  # Remove tsvector field
 
-                    # Parse metadata if it's a string
-                    if isinstance(fact_data.get("metadata"), str):
-                        fact_data["metadata"] = json.loads(fact_data["metadata"])
-
-                    # Backfill fact_id when underlying storage returns generic id
-                    if "fact_id" not in fact_data and "id" in fact_data:
-                        fact_data["fact_id"] = str(fact_data["id"])
-
-                    facts.append(Fact(**fact_data))
+                    facts.append(Fact(**self._fact_data(fact_data)))
 
                 logger.info(
                     f"L2 search found {len(facts)} facts for query '{query}' "
@@ -616,9 +686,10 @@ class WorkingMemoryTier(BaseTier[Fact]):
             if not update_data:
                 return False
 
-            await self.postgres.update(
-                "working_memory", filters={"fact_id": fact_id}, data=update_data
-            )
+            filters = await self._fact_row_filter(fact_id)
+            if filters is None:
+                return False
+            await self.postgres.update("working_memory", filters=filters, data=update_data)
 
             logger.debug(f"Updated CIAR score for fact {fact_id}: {update_data}")
             return True
@@ -642,9 +713,9 @@ class WorkingMemoryTier(BaseTier[Fact]):
             start_time = time.perf_counter()
             try:
                 if isinstance(self.postgres, PostgresAdapter):
-                    result = await self.postgres.delete_by_filters(
-                        "working_memory",
-                        filters={"fact_id": fact_id},
+                    filters = await self._fact_row_filter(fact_id)
+                    result = filters is not None and await self.postgres.delete_by_filters(
+                        "working_memory", filters=filters,
                     )
                 else:
                     result = await self.postgres.delete(fact_id)
@@ -765,7 +836,7 @@ class WorkingMemoryTier(BaseTier[Fact]):
                 "error": str(e),
             }
 
-    async def _update_access_tracking(self, fact: Fact) -> None:
+    async def _update_access_tracking(self, fact: Fact, *, row_id: Any = None) -> None:
         """
         Update access tracking for a fact.
 
@@ -782,7 +853,7 @@ class WorkingMemoryTier(BaseTier[Fact]):
             # Update in database
             await self.postgres.update(
                 "working_memory",
-                filters={"fact_id": fact.fact_id},
+                filters={"id": row_id} if row_id is not None else {"fact_id": fact.fact_id},
                 data={
                     "last_accessed": fact.last_accessed,
                     "access_count": fact.access_count,

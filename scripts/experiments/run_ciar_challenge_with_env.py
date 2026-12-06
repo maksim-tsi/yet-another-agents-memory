@@ -18,6 +18,8 @@ from typing import Any
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 HARNESS = PROJECT_ROOT / "scripts" / "experiments" / "run_ciar_challenge.py"
 
 REQUIRED_KEYS = ("OPENROUTER_API_KEY", "REDIS_URL", "POSTGRES_URL")
@@ -61,12 +63,18 @@ def is_sensitive_key(key: str) -> bool:
 
 def load_env_values(env_path: Path, *, override: bool = False) -> dict[str, Any]:
     """Load dotenv values into os.environ and return non-secret load metadata."""
+    from src.observability.phoenix_m4 import m4_phoenix_requested
+
+    strict_phoenix = m4_phoenix_requested()
     parsed = parse_env_file(env_path)
     loaded: list[str] = []
     already_present: list[str] = []
     skipped_existing: list[str] = []
 
     for key, value in parsed.items():
+        if strict_phoenix and key.startswith(("PHOENIX_", "OTEL_EXPORTER_OTLP_")):
+            skipped_existing.append(key)
+            continue
         if key in os.environ and not override:
             already_present.append(key)
             skipped_existing.append(key)
@@ -113,8 +121,11 @@ def force_data_node_service_urls(data_node_ip: str) -> list[str]:
         os.environ["POSTGRES_URL"] = replace_url_host_port(postgres_url, data_node_ip, 5432)
         changed.append("POSTGRES_URL")
 
-    os.environ["PHOENIX_COLLECTOR_ENDPOINT"] = f"http://{data_node_ip}:6006/v1/traces"
-    changed.append("PHOENIX_COLLECTOR_ENDPOINT")
+    from src.observability.phoenix_m4 import m4_phoenix_requested
+
+    if not m4_phoenix_requested():
+        os.environ["PHOENIX_COLLECTOR_ENDPOINT"] = f"http://{data_node_ip}:6006/v1/traces"
+        changed.append("PHOENIX_COLLECTOR_ENDPOINT")
     return changed
 
 
@@ -132,8 +143,15 @@ def print_presence(summary: dict[str, Any]) -> None:
 def build_harness_command(args: argparse.Namespace) -> list[str]:
     data_node_ip = args.data_node_ip or os.environ.get("DATA_NODE_IP", DEFAULT_DATA_NODE_IP)
     run_id = args.run_id or f"ciar-exp-live-env-{utc_stamp()}"
-    phoenix_project_name = args.phoenix_project_name or run_id.replace("ciar-exp-", "ciar-challenge-")
-    phoenix_endpoint = args.phoenix_endpoint or f"http://{data_node_ip}:6006/v1/traces"
+    from src.observability.phoenix_m4 import m4_phoenix_requested, m4_phoenix_settings
+
+    if m4_phoenix_requested():
+        phoenix_project_name, phoenix_endpoint = m4_phoenix_settings(
+            project=args.phoenix_project_name, endpoint=args.phoenix_endpoint,
+        )
+    else:
+        phoenix_project_name = args.phoenix_project_name or run_id.replace("ciar-exp-", "ciar-challenge-")
+        phoenix_endpoint = args.phoenix_endpoint or f"http://{data_node_ip}:6006/v1/traces"
 
     os.environ.setdefault("MAS_REDIS_TIMEOUT", str(args.redis_timeout))
     os.environ.setdefault("MAS_OPENROUTER_TIMEOUT", str(args.openrouter_timeout))

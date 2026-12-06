@@ -419,6 +419,19 @@ def _read_env_with_fallback(*keys: str, default: str) -> str:
     return default
 
 
+def _qdrant_adapter_config(config: WrapperConfig) -> dict[str, Any]:
+    """Build the L3 Qdrant adapter config, including the optional API key.
+
+    An unset or empty QDRANT_API_KEY means an unauthenticated Qdrant.
+    """
+    return {
+        "url": _read_env_or_raise("QDRANT_URL"),
+        "api_key": os.environ.get("QDRANT_API_KEY") or None,
+        "collection_name": config.l3_collection_name,
+        "vector_size": config.l3_vector_size,
+    }
+
+
 async def initialize_state(config: WrapperConfig) -> AgentWrapperState:
     """Initialize storage adapters, tiers, memory system, and agent."""
 
@@ -464,13 +477,7 @@ async def initialize_state(config: WrapperConfig) -> AgentWrapperState:
     await l1_tier.initialize()
     await l2_tier.initialize()
 
-    qdrant_adapter = QdrantAdapter(
-        {
-            "url": _read_env_or_raise("QDRANT_URL"),
-            "collection_name": config.l3_collection_name,
-            "vector_size": config.l3_vector_size,
-        }
-    )
+    qdrant_adapter = QdrantAdapter(_qdrant_adapter_config(config))
     neo4j_adapter = Neo4jAdapter(
         {
             "uri": _read_env_or_raise("NEO4J_URI"),

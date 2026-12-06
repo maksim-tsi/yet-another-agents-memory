@@ -80,6 +80,21 @@ class TestQdrantAdapterUnit:
             # Should call create_collection
             mock_qdrant_client.create_collection.assert_called_once()
 
+    async def test_connect_never_creates_owner_managed_collection(self, mock_qdrant_client):
+        mock_qdrant_client.get_collection.side_effect = RuntimeError("No collection access")
+        with patch("src.storage.qdrant_adapter.AsyncQdrantClient", return_value=mock_qdrant_client):
+            adapter = QdrantAdapter(
+                {
+                    "url": "http://localhost:6333",
+                    "collection_name": "owner_collection",
+                    "auto_create_collection": False,
+                }
+            )
+            with pytest.raises(StorageConnectionError):
+                await adapter.connect()
+            mock_qdrant_client.create_collection.assert_not_called()
+            assert not adapter.is_connected
+
     async def test_disconnect(self, mock_qdrant_client):
         """Test disconnection."""
         with patch("src.storage.qdrant_adapter.AsyncQdrantClient", return_value=mock_qdrant_client):

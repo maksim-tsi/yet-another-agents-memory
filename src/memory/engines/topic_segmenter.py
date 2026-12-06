@@ -22,6 +22,10 @@ from src.memory.schemas.topic_segmentation import (
 
 logger = logging.getLogger(__name__)
 
+REPLAY_MAX_SEGMENTS = 3
+REPLAY_TOPIC_SEGMENTATION_SCHEMA = TOPIC_SEGMENTATION_SCHEMA.model_copy(deep=True)
+REPLAY_TOPIC_SEGMENTATION_SCHEMA.properties["segments"].max_items = REPLAY_MAX_SEGMENTS
+
 
 class TopicSegmentationError(Exception):
     """Raised when topic segmentation fails."""
@@ -139,6 +143,8 @@ class TopicSegmenter:
         try:
             return await self._segment_with_llm(turns, metadata)
         except Exception as e:
+            if metadata and metadata.get("ciar_replay"):
+                raise TopicSegmentationError("CIAR replay segmentation failed") from e
             logger.error(f"Topic segmentation failed: {e}")
             # Fallback: Create a single segment from all turns
             return [self._create_fallback_segment(turns, metadata)]
@@ -152,20 +158,33 @@ class TopicSegmenter:
 
         prompt = f"Segment the following conversation into coherent topics:\n\n{formatted}"
 
+        replay = bool(metadata and metadata.get("ciar_replay"))
+        instruction = TOPIC_SEGMENTATION_SYSTEM_INSTRUCTION
+        if replay:
+            instruction += (
+                f"\nUse at most {REPLAY_MAX_SEGMENTS} segments. Cover all substantive input. "
+                "Use brief summaries and key points. Preserve any correction or condition as a topic."
+            )
+
         # Make LLM call with structured output
         response = await self.llm_client.generate(
             prompt=prompt,
             model=self.model_name,
-            system_instruction=TOPIC_SEGMENTATION_SYSTEM_INSTRUCTION,
-            response_schema=TOPIC_SEGMENTATION_SCHEMA,
-            temperature=0.3,
+            system_instruction=instruction,
+            response_schema=REPLAY_TOPIC_SEGMENTATION_SCHEMA if replay else TOPIC_SEGMENTATION_SCHEMA,
+            temperature=0.0 if replay else 0.3,
             max_output_tokens=self.max_output_tokens,
         )
+
+        if replay and response.metadata.get("finish_reason") in {"length", "max_tokens"}:
+            raise TopicSegmentationError("CIAR replay segmentation was capped")
 
         # Parse response; tolerate markdown fences from some providers
         try:
             text = (response.text or "").strip()
             if not text:
+                if replay:
+                    raise TopicSegmentationError("CIAR replay segmentation returned empty text")
                 logger.warning(
                     "LLM returned empty text for topic segmentation (provider=%s, model=%s). Using fallback.",
                     getattr(response, "provider", None),
@@ -207,6 +226,8 @@ class TopicSegmenter:
                     )
                     segments.append(segment)
                 except ValidationError as ve:
+                    if replay:
+                        raise TopicSegmentationError("Invalid CIAR replay segment") from ve
                     logger.warning(f"Skipping invalid segment from LLM: {ve}")
                     continue
 
@@ -217,6 +238,8 @@ class TopicSegmenter:
             return segments
 
         except json.JSONDecodeError as e:
+            if replay:
+                raise TopicSegmentationError("Invalid CIAR replay segmentation JSON") from e
             # Do not fail the caller; this is a best-effort enrichment step.
             logger.warning("Failed to parse LLM JSON response for topic segmentation: %s", e)
             return [self._create_fallback_segment(turns, metadata)]

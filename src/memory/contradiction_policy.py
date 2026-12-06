@@ -8,12 +8,119 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import ClassVar
 
 from src.memory.models import Fact
 
-CONTRADICTION_POLICY_MODES = {"off", "metadata_only", "suppress_superseded"}
+SCOPED_REVISION_MODE = "scoped_revision"
+REVISION_ATTESTATION_KEY = "ciar_revision_admitted"
+REVISION_SCOPE_LIMIT = 2048
+CONTRADICTION_POLICY_MODES = {"off", "metadata_only", "suppress_superseded", SCOPED_REVISION_MODE}
+
+
+class IncompleteRevisionScope(RuntimeError):
+    """Current version selection requires every retained revision in a session."""
+
+
+@dataclass(frozen=True)
+class ScopedRevision:
+    """A source-backed revision to one property under one exact condition."""
+
+    subject: str
+    predicate: str
+    condition: str
+    operation: str
+    source_order: int
+
+    @classmethod
+    def from_metadata(cls, value: object) -> ScopedRevision | None:
+        if not isinstance(value, dict):
+            return None
+        subject, predicate, condition = (value.get(k) for k in ("subject", "predicate", "condition"))
+        if not all(
+            isinstance(text, str)
+            and text == text.strip()
+            and len(text) <= 256
+            and (not text or text.isprintable())
+            for text in (subject, predicate, condition)
+        ) or not subject or not predicate:
+            return None
+        operation, order = value.get("operation"), value.get("source_order")
+        if operation not in ("set", "revoke") or type(order) is not int or order < 1:
+            return None
+        return cls(subject, predicate, condition, operation, order)
+
+
+SOURCE_TIME_KEY = "ciar_source_observed_at"
+_SOURCE_DATE = re.compile(r"^([A-Z][a-z]{2,8}\.? \d{1,2}, \d{4})")
+
+
+def source_date(fact: Fact) -> date | None:
+    """Calendar date of a fact's source turn, from ``ciar_source_observed_at`` ("Feb 07, 2024, 10:31:05")."""
+    value = fact.metadata.get(SOURCE_TIME_KEY)
+    if not isinstance(value, str):
+        return None
+    return parse_calendar_date(value)
+
+
+def parse_calendar_date(text: str) -> date | None:
+    """Parse a leading "Sep 04, 2025" or "September 4, 2025" date; None when absent or invalid."""
+    match = _SOURCE_DATE.match(text.strip())
+    if not match:
+        return None
+    raw = match.group(1).replace(".", "")
+    for pattern in ("%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(raw, pattern).date()
+        except ValueError:
+            continue
+    return None
+
+
+def facts_as_of(facts: list[Fact], as_of: date) -> list[Fact]:
+    """Drop facts whose source turn is dated after ``as_of`` (YAAM-REQ-0045).
+
+    Applied to a complete revision scope before :func:`select_current_revisions`, so a value
+    superseded only after ``as_of`` becomes current again. Facts without a source date are kept:
+    their time cannot be judged.
+    """
+    return [fact for fact in facts if (observed := source_date(fact)) is None or observed <= as_of]
+
+
+def select_current_revisions(facts: list[Fact], *, condition: str | None = None) -> list[Fact]:
+    """Resolve explicitly admitted versions over a complete scope before ranking.
+
+    Keep legacy/unversioned records and return an active revocation as its
+    own evidence. Conflicting observations with the same source order do
+    not supersede a previously settled version.
+    """
+    selected: set[int] = set()
+    groups: dict[tuple[str, str, str, str, str], dict[int, list[tuple[int, ScopedRevision]]]] = {}
+    for index, fact in enumerate(facts):
+        revision = ScopedRevision.from_metadata(fact.metadata.get(REVISION_ATTESTATION_KEY))
+        if revision is None or not fact.source_uri:
+            selected.add(index)
+            continue
+        if condition is not None and revision.condition not in ("", condition):
+            continue
+        key = (
+            fact.session_id, str(fact.fact_type), revision.subject, revision.predicate,
+            revision.condition,
+        )
+        groups.setdefault(key, defaultdict(list))[revision.source_order].append((index, revision))
+
+    for versions in groups.values():
+        for order in sorted(versions, reverse=True):
+            entries = versions[order]
+            signatures = {(r.operation, facts[i].content) for i, r in entries}
+            if len(signatures) == 1:
+                selected.add(entries[0][0])
+                break
+
+    return [fact for index, fact in enumerate(facts) if index in selected]
 
 
 @dataclass
@@ -133,7 +240,7 @@ class ContradictionPolicy:
         existing_facts: list[Fact] | None = None,
     ) -> dict[str, ContradictionAssessment]:
         """Assess a batch of candidate facts against earlier/session facts."""
-        if self.mode == "off":
+        if self.mode in ("off", SCOPED_REVISION_MODE):
             return {}
 
         assessments = {

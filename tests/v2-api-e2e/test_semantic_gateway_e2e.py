@@ -6,20 +6,25 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 import httpx
-from dotenv import load_dotenv
 from qdrant_client import AsyncQdrantClient
 
 pytestmark = pytest.mark.integration
 
-# MUST load environment before importing src.server or else missing REDIS_URL will fail initialization
-load_dotenv(override=True)
-
+# tests/conftest.py has already loaded .env (unless PYTHON_DOTENV_DISABLED is set).
+# Every variable this module sets for the src.server import is listed here and
+# restored right after that import. Collection runs even when the integration
+# tests are skipped, so a leaked data-node URL would redirect unrelated tests
+# (for example the Redis lifecycle tests) to shared services. See LL-20261130-03.
 _SCOPED_ENV_KEYS = (
     "MAS_V2_MODE",
     "EMBEDDING_DIMENSIONS",
     "YAAM_PROJECT_ID",
     "MAS_L3_COLLECTION",
     "MAS_L4_COLLECTION",
+    "REDIS_URL",
+    "POSTGRES_URL",
+    "MAS_AGENT_TYPE",
+    "AGENT_TYPE",
 )
 _ORIGINAL_SCOPED_ENV = {key: os.environ.get(key) for key in _SCOPED_ENV_KEYS}
 
@@ -35,7 +40,8 @@ postgres_user = os.environ.get("POSTGRES_USER", "postgres")
 postgres_password = os.environ.get("POSTGRES_PASSWORD", "postgres")
 postgres_db = os.environ.get("POSTGRES_DB", "postgres")
 
-# Fix missing REDIS_URL/POSTGRES_URL if python-dotenv basic interpolation failed
+# src.server builds its config at import and requires REDIS_URL/POSTGRES_URL.
+# Defaults point at the live E2E node but apply only to this import.
 if "REDIS_URL" not in os.environ or "${" in os.environ["REDIS_URL"]:
     os.environ["REDIS_URL"] = f"redis://{data_node_ip}:{redis_port}/0"
 
@@ -50,8 +56,7 @@ if "MAS_AGENT_TYPE" in os.environ:
 if "AGENT_TYPE" in os.environ:
     del os.environ["AGENT_TYPE"]
 
-# Force v2 behavior for app import, then restore so collection does not
-# contaminate unrelated unit tests.
+# Force v2 behavior for app import.
 os.environ["MAS_V2_MODE"] = "true"
 os.environ.setdefault("YAAM_PROJECT_ID", "test")
 # Enforce empirically verified native dimension for qwen/qwen3-embedding-8b.

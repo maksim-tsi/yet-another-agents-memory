@@ -261,6 +261,8 @@ class Episode(BaseModel):
     # Content
     summary: str = Field(..., min_length=10, max_length=10000)
     narrative: str | None = None  # Longer form narrative
+    source_text: str | None = Field(default=None, exclude=True, repr=False)
+    stored_scope_verified: bool = Field(default=False, exclude=True, repr=False)
 
     # Source facts
     source_fact_ids: list[str] = Field(default_factory=list)

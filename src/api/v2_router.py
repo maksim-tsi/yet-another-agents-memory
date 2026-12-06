@@ -531,6 +531,7 @@ async def semantic_query(request: Request, payload: L3SemanticQueryRequest) -> d
                 scope=scope,
                 query=payload.nl_query,
                 limit=payload.top_k,
+                include_evidence=payload.include_evidence,
             )
         except Exception as exc:
             logger.exception("LLM Provider failed during query")

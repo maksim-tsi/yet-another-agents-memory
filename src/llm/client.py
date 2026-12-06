@@ -19,6 +19,7 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Any, ClassVar, cast
 
 from src.llm.providers.base import BaseProvider, LLMResponse, ProviderHealth
+from src.observability.phoenix_m4 import m4_phoenix_requested, m4_phoenix_settings
 
 logger = logging.getLogger(__name__)
 
@@ -179,19 +180,22 @@ def _instrument_provider_sdks(tracer_provider: Any) -> None:
 # Phoenix/OpenTelemetry auto-instrumentation (optional)
 def _init_phoenix_instrumentation() -> None:
     """Initialize Phoenix/OpenTelemetry instrumentation if configured."""
+    strict = m4_phoenix_requested()
     endpoint = os.environ.get("PHOENIX_COLLECTOR_ENDPOINT")
-    if not endpoint:
+    if strict:
+        project_name, endpoint = m4_phoenix_settings()
+    elif not endpoint:
         logger.debug(
             "PHOENIX_COLLECTOR_ENDPOINT not set; Phoenix instrumentation disabled. "
             "Set to http://<host>:6006/v1/traces to enable."
         )
         return
-
-    agent_type = os.environ.get("AGENT_TYPE")
-    default_project = (
-        f"{PHOENIX_DEFAULT_PROJECT}-{agent_type}" if agent_type else PHOENIX_DEFAULT_PROJECT
-    )
-    project_name = os.environ.get("PHOENIX_PROJECT_NAME", default_project)
+    else:
+        agent_type = os.environ.get("AGENT_TYPE")
+        default_project = (
+            f"{PHOENIX_DEFAULT_PROJECT}-{agent_type}" if agent_type else PHOENIX_DEFAULT_PROJECT
+        )
+        project_name = os.environ.get("PHOENIX_PROJECT_NAME", default_project)
 
     try:
         global _PHOENIX_INITIALIZED
@@ -204,8 +208,11 @@ def _init_phoenix_instrumentation() -> None:
         # Register tracer provider with Phoenix collector
         # Check if tracer provider is already registered to avoid "Overriding of current TracerProvider" warning
         current_provider = _get_current_tracer_provider()
+        can_register = _is_proxy_tracer_provider(current_provider)
+        if strict and not can_register:
+            raise RuntimeError("M4 Phoenix requires a fresh YAAM-owned tracer provider")
 
-        if _is_proxy_tracer_provider(current_provider):
+        if can_register:
             # Only register if no real provider is set
             use_batch = _phoenix_uses_batch_span_processor()
             tracer_provider = _register_phoenix_tracer_provider(
@@ -228,22 +235,36 @@ def _init_phoenix_instrumentation() -> None:
         _instrument_provider_sdks(tracer_provider)
 
     except ImportError:
+        if strict:
+            _PHOENIX_INITIALIZED = False
+            raise
         logger.debug(
             "arize-phoenix not installed; run 'pip install arize-phoenix' to enable tracing"
         )
     except Exception as e:
+        if strict:
+            _PHOENIX_INITIALIZED = False
+            raise
         logger.warning("Failed to initialize Phoenix instrumentation: %s", e)
 
 
 def ensure_phoenix_instrumentation() -> None:
     """Ensure Phoenix instrumentation is initialized for current environment."""
     global _PHOENIX_INITIALIZED
-    agent_type = os.environ.get("AGENT_TYPE")
-    desired_project = os.environ.get(
-        "PHOENIX_PROJECT_NAME",
-        f"{PHOENIX_DEFAULT_PROJECT}-{agent_type}" if agent_type else PHOENIX_DEFAULT_PROJECT,
-    )
-    if _PHOENIX_INITIALIZED and desired_project == _PHOENIX_PROJECT_NAME:
+    strict = m4_phoenix_requested()
+    if strict:
+        desired_project, _ = m4_phoenix_settings()
+    else:
+        agent_type = os.environ.get("AGENT_TYPE")
+        desired_project = os.environ.get(
+            "PHOENIX_PROJECT_NAME",
+            f"{PHOENIX_DEFAULT_PROJECT}-{agent_type}" if agent_type else PHOENIX_DEFAULT_PROJECT,
+        )
+    if (
+        _PHOENIX_INITIALIZED
+        and desired_project == _PHOENIX_PROJECT_NAME
+        and (not strict or _PHOENIX_OWNED_TRACER_PROVIDER is _get_current_tracer_provider())
+    ):
         return
     _init_phoenix_instrumentation()
 
@@ -278,8 +299,12 @@ def shutdown_phoenix_instrumentation() -> None:
     _PHOENIX_PROJECT_NAME = None
 
 
-# Initialize at module load time (idempotent)
-ensure_phoenix_instrumentation()
+# Initialize at module load time (idempotent). Importing the client must not
+# fail; strict M4 misconfiguration resurfaces on the next explicit call.
+try:
+    ensure_phoenix_instrumentation()
+except Exception as _phoenix_import_error:
+    logger.error("Phoenix instrumentation disabled at import: %s", _phoenix_import_error)
 
 
 @dataclass
