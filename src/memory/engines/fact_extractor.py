@@ -20,15 +20,38 @@ from src.memory.models import Fact, FactCategory, FactType
 from src.memory.schemas.fact_extraction import (
     FACT_EXTRACTION_SCHEMA,
     FACT_EXTRACTION_SYSTEM_INSTRUCTION,
+    NATURAL_FACT_EXTRACTION_SCHEMA,
+    NATURAL_FACT_EXTRACTION_SYSTEM_INSTRUCTION,
+    NATURAL_FACT_EXTRACTION_SYSTEM_INSTRUCTION_V2,
+    REPLAY_FACT_EXTRACTION_SCHEMA,
+    REPLAY_FACT_EXTRACTION_SYSTEM_INSTRUCTION,
 )
 
 logger = logging.getLogger(__name__)
+
+CIAR_EXTRACTION_PROMPT_ENV = "YAAM_CIAR_EXTRACTION_PROMPT"
 
 
 class FactExtractionError(Exception):
     """Raised when fact extraction fails."""
 
     pass
+
+
+def _select_natural_instruction() -> str:
+    """Return the CIAR natural instruction selected by YAAM_CIAR_EXTRACTION_PROMPT.
+
+    Unset or "v2" selects V2 (default since the 2026-12-03 confirmation); "v1" restores the
+    earlier instruction. Any other value is an error.
+    """
+    selector = os.environ.get(CIAR_EXTRACTION_PROMPT_ENV, "v2")
+    if selector == "v2":
+        return NATURAL_FACT_EXTRACTION_SYSTEM_INSTRUCTION_V2
+    if selector == "v1":
+        return NATURAL_FACT_EXTRACTION_SYSTEM_INSTRUCTION
+    raise FactExtractionError(
+        f"Invalid {CIAR_EXTRACTION_PROMPT_ENV}={selector!r}; expected 'v1', 'v2' or unset"
+    )
 
 
 class FactExtractor:
@@ -74,6 +97,8 @@ class FactExtractor:
         try:
             return await self._extract_with_llm(text, metadata)
         except Exception as e:
+            if metadata and metadata.get("ciar_replay"):
+                raise FactExtractionError("CIAR replay extraction failed") from e
             logger.warning(f"LLM extraction failed: {e}. Falling back to rules.")
             return self._extract_with_rules(text, metadata)
 
@@ -83,23 +108,35 @@ class FactExtractor:
         """Extract facts using LLM with native structured output."""
         prompt = f"Extract significant facts from the following conversation:\n\n{text}"
 
+        replay = bool(metadata and metadata.get("ciar_replay"))
+        natural = bool(replay and metadata and metadata.get("ciar_natural_revision"))
+        if natural:
+            instruction, schema = _select_natural_instruction(), NATURAL_FACT_EXTRACTION_SCHEMA
+        elif replay:
+            instruction, schema = REPLAY_FACT_EXTRACTION_SYSTEM_INSTRUCTION, REPLAY_FACT_EXTRACTION_SCHEMA
+        else:
+            instruction, schema = FACT_EXTRACTION_SYSTEM_INSTRUCTION, FACT_EXTRACTION_SCHEMA
         response = await self.llm_client.generate(
             prompt=prompt,
             model=self.model_name,
-            system_instruction=FACT_EXTRACTION_SYSTEM_INSTRUCTION,
-            response_schema=FACT_EXTRACTION_SCHEMA,
+            system_instruction=instruction,
+            response_schema=schema,
             temperature=0.0,
             max_output_tokens=self.max_output_tokens,
         )
 
-        # Temporary Debug Log
-        logger.info(f"DEBUG: Input text to extractor: {text[:100]}...")
-        logger.info(f"DEBUG: Raw LLM Extraction Response: {response.text}")
+        if replay and response.metadata.get("finish_reason") in {"length", "max_tokens"}:
+            raise FactExtractionError("CIAR replay extraction was capped")
+        if not replay:
+            logger.info(f"DEBUG: Input text to extractor: {text[:100]}...")
+            logger.info(f"DEBUG: Raw LLM Extraction Response: {response.text}")
 
         try:
             # Parse JSON response (no markdown cleanup needed with structured output)
             data = json.loads(response.text)
             raw_facts = data.get("facts", [])
+            if natural and ("facts" not in data or not isinstance(raw_facts, list) or len(raw_facts) > 12):
+                raise FactExtractionError("invalid natural revision extraction envelope")
 
             facts = []
             for rf in raw_facts:
@@ -121,9 +158,12 @@ class FactExtractor:
                         age_decay=1.0,
                         recency_boost=1.0,
                         justification=rf.get("justification"),
+                        metadata={"ciar_revision_proposal": rf.get("revision")} if replay else {},
                     )
                     facts.append(fact)
                 except ValidationError as ve:
+                    if replay:
+                        raise FactExtractionError("invalid fact in CIAR replay response") from ve
                     logger.warning(f"Skipping invalid fact from LLM: {ve}")
                     continue
 

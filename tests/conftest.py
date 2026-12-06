@@ -15,9 +15,18 @@ from dotenv import load_dotenv
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 
-# Load environment variables from .env file
+def _load_test_dotenv(path: str) -> bool:
+    """Fill unset variables from .env; never overwrite the caller's environment.
+
+    Explicit shell values (for example loopback REDIS_URL/POSTGRES_URL for an
+    isolated run) must win over .env, which may point at shared lab services.
+    Set PYTHON_DOTENV_DISABLED=1 to skip .env entirely. See LL-20261130-03.
+    """
+    return load_dotenv(path, override=False)
+
+
 dotenv_path = os.path.join(project_root, ".env")
-load_dotenv(dotenv_path, override=True)
+_load_test_dotenv(dotenv_path)
 
 def pytest_collection_modifyitems(config, items):
     """Modify test collection to skip tests based on markers and flags"""

@@ -36,6 +36,20 @@ depend on undocumented shape changes:
 - `POST /v2/memory/l3/query`
 - `POST /v2/memory/l4/finalize`
 
+### L3 evidence text
+
+`POST /v2/memory/l3/query` returns an episode summary in `results[].content`.
+For evidence-aware callers, set `include_evidence` to `true`, send a concrete
+`session_id`, and choose `top_k` from 1 through 8. The query uses the same
+ranking and returns `results[].evidence_text` with an `evidence_kind` of
+`source` (the stored observation), `source_prefix` (bounded to 8,192 UTF-8
+bytes at a character boundary), or `summary` (the available text for a
+legacy episode without a stored observation). The evidence view requires matching
+project and session fields on the stored point. Records with missing or
+conflicting stored scope are excluded from this view. Each result keeps its episode
+source ID and session provenance. Apply the generator's evidence token budget
+when assembling the prompt, including the source labels and separators.
+
 ## Explicit Public Endpoints
 
 YAAM 0.10 also exposes explicit endpoints for public customer workflows:

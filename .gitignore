@@ -252,3 +252,7 @@ tests/integration/perf_results.json
 
 # Tree
 tree.txt
+.env.pre-auth.20260830T0940Z
+
+# Claude Code personal settings (permission allow rules) stay local
+.claude/settings.local.json

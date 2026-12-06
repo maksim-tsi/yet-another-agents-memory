@@ -83,6 +83,7 @@ class QdrantAdapter(StorageAdapter):
         self.collection_name = config.get("collection_name", "semantic_memory")
         self.vector_size = config.get("vector_size", 384)
         self.distance = config.get("distance", "Cosine")
+        self.auto_create_collection = config.get("auto_create_collection", True)
         self.client: AsyncQdrantClient | None = None
 
         if not self.url:
@@ -94,7 +95,7 @@ class QdrantAdapter(StorageAdapter):
         """
         Connect to Qdrant and ensure collection exists.
 
-        Creates collection if it doesn't exist with configured vector parameters.
+        Can create a missing collection unless auto-creation is disabled.
         """
         async with OperationTimer(self.metrics, "connect"):
             if self._connected and self.client:
@@ -109,7 +110,8 @@ class QdrantAdapter(StorageAdapter):
                 try:
                     await self.client.get_collection(self.collection_name)
                 except Exception:
-                    # Collection doesn't exist, create it
+                    if not self.auto_create_collection:
+                        raise
                     distance_map = {
                         "Cosine": Distance.COSINE,
                         "Euclid": Distance.EUCLID,

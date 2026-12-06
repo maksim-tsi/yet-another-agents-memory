@@ -3,7 +3,7 @@
 import json
 import uuid
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal, cast
 
 import redis
@@ -12,7 +12,15 @@ from pydantic import BaseModel, Field, ValidationError
 from src.llm.client import LLMClient
 from src.memory.artifacts.repository import ArtifactRepository
 from src.memory.artifacts.service import ArtifactService
-from src.memory.contradiction_policy import CONTRADICTION_POLICY_MODES, ContradictionPolicy
+from src.memory.contradiction_policy import (
+    CONTRADICTION_POLICY_MODES,
+    REVISION_SCOPE_LIMIT,
+    SCOPED_REVISION_MODE,
+    ContradictionPolicy,
+    IncompleteRevisionScope,
+    facts_as_of,
+    select_current_revisions,
+)
 from src.memory.engines.consolidation_engine import ConsolidationEngine
 from src.memory.engines.distillation_engine import DistillationEngine
 from src.memory.engines.promotion_engine import PromotionEngine
@@ -493,7 +501,13 @@ class UnifiedMemorySystem(HybridMemorySystem):
     # --- Cross-Tier Query Implementation ---
 
     async def query_memory(
-        self, session_id: str, query: str, limit: int = 10, weights: SearchWeights | None = None
+        self,
+        session_id: str,
+        query: str,
+        limit: int = 10,
+        weights: SearchWeights | None = None,
+        *,
+        condition: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Hybrid semantic search across L2, L3, and L4 tiers.
@@ -537,16 +551,9 @@ class UnifiedMemorySystem(HybridMemorySystem):
                 },
             ) as span:
                 try:
-                    if hasattr(self.l2_tier, "search_facts"):
-                        l2_facts = await self.l2_tier.search_facts(
-                            query=query, session_id=session_id, limit=limit
-                        )
-                    elif hasattr(self.l2_tier, "query_by_session"):
-                        l2_facts = await self.l2_tier.query_by_session(
-                            session_id=session_id, limit=limit
-                        )
-                    else:
-                        l2_facts = []
+                    l2_facts = await self.read_current_l2(
+                        session_id, query=query, limit=limit, condition=condition
+                    )
 
                     set_span_attributes(
                         span,
@@ -557,8 +564,6 @@ class UnifiedMemorySystem(HybridMemorySystem):
                             "yaam.retrieval.result_count": len(l2_facts),
                         },
                     )
-
-                    l2_facts = self._filter_superseded_l2_facts(l2_facts)
 
                     if l2_facts:
                         l2_scores = [f.ciar_score for f in l2_facts]
@@ -585,6 +590,8 @@ class UnifiedMemorySystem(HybridMemorySystem):
                                     },
                                 }
                             )
+                except IncompleteRevisionScope:
+                    raise
                 except Exception as e:
                     set_span_error(span, e)
                     print(f"L2 query failed: {e}")
@@ -716,7 +723,13 @@ class UnifiedMemorySystem(HybridMemorySystem):
         return all_results[:limit]
 
     async def get_context_block(
-        self, session_id: str, min_ciar: float = 0.6, max_turns: int = 20, max_facts: int = 10
+        self,
+        session_id: str,
+        min_ciar: float = 0.6,
+        max_turns: int = 20,
+        max_facts: int = 10,
+        *,
+        condition: str | None = None,
     ) -> ContextBlock:
         """
         Assemble context block for prompt injection.
@@ -762,15 +775,13 @@ class UnifiedMemorySystem(HybridMemorySystem):
         # Retrieve L2 high-CIAR facts
         if self.l2_tier:
             try:
-                if hasattr(self.l2_tier, "query_by_session"):
-                    facts = await self.l2_tier.query_by_session(
-                        session_id=session_id, min_ciar_score=min_ciar, limit=max_facts
-                    )
-                else:
-                    facts = []
-                facts = self._filter_superseded_l2_facts(facts)
+                facts = await self.read_current_l2(
+                    session_id, min_ciar=min_ciar, limit=max_facts, condition=condition
+                )
                 context.significant_facts = facts
                 context.fact_count = len(facts)
+            except IncompleteRevisionScope:
+                raise
             except Exception as e:
                 print(f"L2 retrieval failed: {e}")
 
@@ -779,11 +790,71 @@ class UnifiedMemorySystem(HybridMemorySystem):
 
         return context
 
-    def _filter_superseded_l2_facts(self, facts: list[Fact]) -> list[Fact]:
-        return ContradictionPolicy.filter_superseded(
-            facts,
-            mode=self.contradiction_policy_mode,
+    async def read_current_l2(
+        self,
+        session_id: str,
+        *,
+        query: str | None = None,
+        min_ciar: float | None = None,
+        limit: int = 10,
+        condition: str | None = None,
+        as_of: date | None = None,
+    ) -> list[Fact]:
+        """Read scoped current facts, preserving tier ordering after version resolution.
+
+        ``as_of`` (YAAM-REQ-0045) reads the state at the end of that calendar day: facts whose
+        source turn is dated later are ignored before versions are resolved. Only the scoped
+        revision mode supports it.
+        """
+        tier = self.l2_tier
+        if tier is None or limit <= 0:
+            return []
+        if self.contradiction_policy_mode == SCOPED_REVISION_MODE:
+            return await self._read_scoped_revision_facts(
+                tier, session_id, query, min_ciar, limit, condition, as_of
+            )
+        if as_of is not None:
+            raise ValueError("as_of reads require the scoped_revision policy")
+        if query is not None and hasattr(tier, "search_facts"):
+            search_kwargs = {} if min_ciar is None else {"min_ciar": min_ciar}
+            facts = await tier.search_facts(
+                query=query, session_id=session_id, limit=limit, **search_kwargs
+            )
+        elif hasattr(tier, "query_by_session"):
+            kwargs = {} if min_ciar is None else {"min_ciar_score": min_ciar}
+            facts = await tier.query_by_session(session_id=session_id, limit=limit, **kwargs)
+        else:
+            facts = []
+        return ContradictionPolicy.filter_superseded(facts, mode=self.contradiction_policy_mode)
+
+    @staticmethod
+    async def _read_scoped_revision_facts(
+        tier: WorkingMemoryTier,
+        session_id: str,
+        query: str | None,
+        min_ciar: float | None,
+        limit: int,
+        condition: str | None,
+        as_of: date | None = None,
+    ) -> list[Fact]:
+        scope = await tier.query_by_session(
+            session_id=session_id, min_ciar_score=0.0, limit=REVISION_SCOPE_LIMIT + 1
         )
+        if len(scope) > REVISION_SCOPE_LIMIT or any(f.session_id != session_id for f in scope):
+            raise IncompleteRevisionScope("Unable to resolve a complete isolated revision scope")
+        if as_of is not None:
+            scope = facts_as_of(scope, as_of)
+        current = select_current_revisions(scope, condition=condition)
+        floor = tier.ciar_threshold if min_ciar is None else min_ciar
+        active_ids = {fact.fact_id for fact in current if fact.ciar_score >= floor}
+        if query is not None and hasattr(tier, "search_facts"):
+            ranked = await tier.search_facts(
+                query=query, session_id=session_id, min_ciar=floor, limit=REVISION_SCOPE_LIMIT + 1
+            )
+            if len(ranked) > REVISION_SCOPE_LIMIT or any(f.session_id != session_id for f in ranked):
+                raise IncompleteRevisionScope("Unable to resolve a complete isolated L2 ranking")
+            return [fact for fact in ranked if fact.fact_id in active_ids][:limit]
+        return [fact for fact in current if fact.fact_id in active_ids][:limit]
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import inspect
 import re
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from src.memory.ciar_formula import calculate_ciar_score
 from src.memory.models import Episode, EpisodeStoreInput, Fact, KnowledgeDocument, SearchWeights
@@ -18,6 +18,7 @@ from src.memory.services.contracts import (
     EvidenceRow,
     EvidenceTableResponse,
     HealthResponse,
+    L3EvidenceResult,
     LeakageGuardResult,
     MemoryResult,
     Provenance,
@@ -54,6 +55,7 @@ HIDDEN_VISIBILITY_SCOPES = frozenset(
 )
 CURATION_RECORD_TYPE = "scm_cert_bench_curation_decision"
 TRACE_CORRELATION_RECORD_TYPE = "scm_cert_bench_trace_correlation"
+L3_EVIDENCE_MAX_BYTES = 8192
 SKILL_FACTORY_DOMAIN = "skill_factory"
 SKILL_FACTORY_DOMAIN_SCAN_LIMIT = 500
 SKILL_FACTORY_METADATA_KEYS = (
@@ -362,10 +364,14 @@ class MemoryGatewayService:
         scope: ScopeEnvelope,
         query: str,
         limit: int = 10,
+        *,
+        include_evidence: bool = False,
     ) -> list[MemoryResult]:
         """Search scoped L3 episodes using existing unified retrieval helpers."""
         self.permission_policy.require("yaam.l3.search_episodes", "read")
         if not getattr(self.memory_system, "l3_tier", None):
+            return []
+        if include_evidence and scope.session_id.strip() in {"", "*"}:
             return []
         storage_scope = self._storage_scope(scope)
         episodes = await self.memory_system._query_l3_episodes(
@@ -373,7 +379,41 @@ class MemoryGatewayService:
             query=query,
             limit=limit,
         )
-        return [memory_result_from_episode(episode, scope) for episode in episodes or []]
+        if not include_evidence:
+            return [memory_result_from_episode(episode, scope) for episode in episodes or []]
+
+        results: list[MemoryResult] = []
+        for episode in episodes or []:
+            visibility = episode.metadata.get("visibility_scope")
+            if (
+                not episode.stored_scope_verified
+                or episode.session_id != storage_scope.session_id
+                or episode.project_id != self.project_id
+                or (
+                    visibility is not None
+                    and (not isinstance(visibility, str) or visibility in HIDDEN_VISIBILITY_SCOPES)
+                )
+            ):
+                continue
+            result = memory_result_from_episode(episode, scope)
+            if result.provenance is None or result.provenance.session_id not in {
+                scope.session_id,
+                storage_scope.session_id,
+            }:
+                continue
+            result.provenance.session_id = scope.session_id
+            raw = (episode.source_text or result.content).encode("utf-8")
+            kind: Literal["source", "source_prefix", "summary"] = "summary"
+            if episode.source_text:
+                kind = "source_prefix" if len(raw) > L3_EVIDENCE_MAX_BYTES else "source"
+            results.append(
+                L3EvidenceResult(
+                    **dict(result),
+                    evidence_text=raw[:L3_EVIDENCE_MAX_BYTES].decode("utf-8", errors="ignore"),
+                    evidence_kind=kind,
+                )
+            )
+        return results
 
     async def get_episode(self, scope: ScopeEnvelope, episode_id: str) -> MemoryResult | None:
         """Resolve a single L3 episode through the tier API."""
@@ -418,6 +458,7 @@ class MemoryGatewayService:
             session_id=storage_scope.session_id,
             project_id=self.project_id,
             summary=text_to_assimilate[:100],
+            source_text=text_to_assimilate,
             time_window_start=now,
             time_window_end=now,
             fact_valid_from=now,

@@ -8,8 +8,10 @@ This engine implements ADR-003's batch processing strategy:
 - Promotes significant segments to L2 Working Memory
 """
 
+import hashlib
+import json
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
@@ -17,8 +19,11 @@ from uuid import uuid4
 from src.memory.ciar_scorer import CIARScorer
 from src.memory.contradiction_policy import (
     CONTRADICTION_POLICY_MODES,
+    REVISION_ATTESTATION_KEY,
+    SCOPED_REVISION_MODE,
     ContradictionAssessment,
     ContradictionPolicy,
+    ScopedRevision,
 )
 from src.memory.engines.base_engine import BaseEngine
 from src.memory.engines.fact_extractor import FactExtractor
@@ -241,6 +246,31 @@ class EvidenceRanker:
         return any(term in content for term in self.ASSISTANT_INFERENCE_TERMS)
 
 
+@dataclass(frozen=True)
+class ReplayBatch:
+    batch_id: str
+    sequence: int
+    turns: list[dict[str, Any]]
+
+    def bind_fact(self, fact: Fact, session_id: str, segment_index: int, fact_index: int) -> None:
+        """Assign a replay identity independent of retry and extraction timestamps."""
+        seed = json.dumps(
+            [session_id, self.batch_id, self.sequence, segment_index, fact_index],
+            separators=(",", ":"),
+        )
+        identity = f"ciar-r7-{hashlib.sha256(seed.encode()).hexdigest()}"
+        fact.fact_id = identity
+        fact.source_uri = fact.source_uri or (
+            f"l1:{session_id}:batch:{self.batch_id}:sequence:{self.sequence}:"
+            f"segment:{segment_index}:fact:{fact_index}"
+        )
+        fact.metadata.update({
+            "ciar_replay_key": identity,
+            "ciar_replay_batch": self.batch_id,
+            "ciar_replay_sequence": self.sequence,
+        })
+
+
 class PromotionEngine(BaseEngine):
     """
     Promotes topic segments from L1 to L2 based on CIAR score.
@@ -294,6 +324,11 @@ class PromotionEngine(BaseEngine):
         self.promotion_threshold = self.config.get(
             "promotion_threshold", self.DEFAULT_PROMOTION_THRESHOLD
         )
+        # Keep bound REVIEW_ONLY facts from CIAR replay in L2 as low priority. CiarReplayService
+        # sets this from YAAM_CIAR_RETAIN_REVIEW_ONLY (default on); other engines leave it off.
+        self.retain_review_only_bound = bool(
+            self.config.get("retain_review_only_bound", False)
+        )
         self.batch_min_turns = self.config.get("batch_min_turns", self.DEFAULT_BATCH_MIN_TURNS)
         self.batch_max_turns = self.config.get("batch_max_turns", self.DEFAULT_BATCH_MAX_TURNS)
         self.promotion_policy_mode = str(
@@ -342,12 +377,21 @@ class PromotionEngine(BaseEngine):
         return []
 
     async def process_session(self, session_id: str) -> dict[str, Any]:
-        """
-        Process a specific session for batch topic segmentation and promotion.
+        """Promote an eligible batch of turns already in L1."""
+        return await self._process_session(session_id)
 
-        This implements ADR-003's batch processing strategy.
-        """
-        stats: dict[str, int | str] = {
+    async def replay_batch(
+        self, session_id: str, batch_id: str, sequence: int, turns: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Promote a fixed chronological batch without adding generated turns to L1."""
+        if not session_id or not batch_id or type(sequence) is not int or sequence < 1 or not turns:
+            raise ValueError("Replay requires a scoped session, batch ID, sequence and turns")
+        return await self._process_session(session_id, ReplayBatch(batch_id, sequence, turns))
+
+    async def _process_session(
+        self, session_id: str, replay: ReplayBatch | None = None
+    ) -> dict[str, Any]:
+        stats: dict[str, Any] = {
             "session_id": session_id,
             "turns_retrieved": 0,
             "segments_created": 0,
@@ -356,11 +400,20 @@ class PromotionEngine(BaseEngine):
             "facts_promoted": 0,
             "facts_filtered": 0,
             "facts_review_only": 0,
+            # Replay-only: REVIEW_ONLY facts with a bound source that were stored in L2
+            # as ciar_low_priority. Counted here INSTEAD of facts_review_only (not both),
+            # so review-only totals still add up to facts_review_only + retained.
+            "facts_review_retained": 0,
             "facts_suppressed": 0,
             "errors": 0,
             "promotion_policy_mode": self.promotion_policy_mode,
             "contradiction_policy_mode": self.contradiction_policy_mode,
         }
+        if replay is not None:
+            stats.update(
+                replayed=True, promotion_calls=1, scored_facts=0,
+                stored_fact_ids=[], facts_revision_admitted=0,
+            )
         logger.info(f"DEBUG: PromotionEngine processing session {session_id}")
 
         def inc(key: str, amount: int = 1) -> None:
@@ -371,30 +424,28 @@ class PromotionEngine(BaseEngine):
             stats[key] = int(current) + amount
 
         try:
-            # 1. Retrieve turns from L1
-            retrieve_session = getattr(self.l1, "retrieve_session", None)
-            if callable(retrieve_session) and not isinstance(
-                retrieve_session, Mock | MagicMock | AsyncMock
-            ):
-                turns = await retrieve_session(session_id)
+            if replay is not None:
+                chronological_turns = replay.turns
+                stats["turns_retrieved"] = len(chronological_turns)
             else:
-                turns = await self.l1.retrieve(session_id)
-            if not turns:
-                return stats
+                retrieve_session = getattr(self.l1, "retrieve_session", None)
+                if callable(retrieve_session) and not isinstance(
+                    retrieve_session, Mock | MagicMock | AsyncMock
+                ):
+                    turns = await retrieve_session(session_id)
+                else:
+                    turns = await self.l1.retrieve(session_id)
+                if not turns:
+                    return stats
+                stats["turns_retrieved"] = len(turns)
+                if len(turns) < self.batch_min_turns:
+                    logger.info(
+                        f"Session {session_id} has {len(turns)} turns, "
+                        f"below minimum threshold {self.batch_min_turns}. Skipping promotion."
+                    )
+                    return stats
+                chronological_turns = list(reversed(turns))
 
-            stats["turns_retrieved"] = len(turns)
-
-            # 2. Check batch threshold
-            if len(turns) < self.batch_min_turns:
-                logger.info(
-                    f"Session {session_id} has {len(turns)} turns, "
-                    f"below minimum threshold {self.batch_min_turns}. Skipping promotion."
-                )
-                return stats
-
-            # 3. Format turns chronologically for segmentation
-            # Assume L1 stores with LPUSH (newest first), so reverse for chronological
-            chronological_turns = list(reversed(turns))
             segment_turns = [
                 turn.model_dump(mode="json") if isinstance(turn, TurnData) else dict(turn)
                 for turn in chronological_turns
@@ -431,7 +482,8 @@ class PromotionEngine(BaseEngine):
             stats["segments_created"] = original_segment_count
 
             # 5. Score and process each segment
-            for segment in segments:
+            rejected_revision_in_last_turn = False
+            for segment_index, segment in enumerate(segments):
                 try:
                     # Calculate segment-level CIAR score
                     # The segment provides certainty and impact from LLM analysis
@@ -459,8 +511,9 @@ class PromotionEngine(BaseEngine):
 
                     if segment_score < self.promotion_threshold:
                         logger.debug(
-                            f"Segment '{segment.topic}' scored {segment_score:.3f}, "
-                            f"below threshold {self.promotion_threshold}. Skipping."
+                            "Segment scored %.3f below threshold %.3f",
+                            segment_score,
+                            self.promotion_threshold,
                         )
                         continue
 
@@ -495,7 +548,11 @@ class PromotionEngine(BaseEngine):
                         facts = [fallback_fact]
                     inc("facts_extracted", len(facts))
 
-                    for fact in facts:
+                    for fact_index, fact in enumerate(facts):
+                        if replay is not None:
+                            if fact.session_id != session_id:
+                                raise ValueError("Replay extraction escaped the scoped session")
+                            replay.bind_fact(fact, session_id, segment_index, fact_index)
                         if fact.fact_type is None:
                             fact.fact_type = FactType.MENTION
                         if fact.fact_category is None:
@@ -514,6 +571,19 @@ class PromotionEngine(BaseEngine):
                             segment_score=segment_score,
                             contradiction=contradiction_assessments.get(fact.fact_id),
                         )
+                        if replay is not None:
+                            inc("scored_facts")
+                        if (
+                            replay is not None
+                            and self.contradiction_policy_mode == SCOPED_REVISION_MODE
+                            and policy_result["decision"] != "STORE"
+                            and ScopedRevision.from_metadata(fact.metadata.get("ciar_revision"))
+                        ):
+                            revision_quote = fact.metadata["ciar_revision"].get("source_quote")
+                            if isinstance(revision_quote, str) and revision_quote:
+                                rejected_revision_in_last_turn |= (
+                                    revision_quote in segment_turns[-1].get("content", "")
+                                )
                         if policy_result["decision"] == "SUPPRESS":
                             if self.telemetry_stream:
                                 await self.telemetry_stream.publish(
@@ -553,6 +623,22 @@ class PromotionEngine(BaseEngine):
                                         "ciar_provenance": fact.metadata.get("ciar_provenance"),
                                     },
                                 )
+                            if self._retains_review_only(fact, replay):
+                                # Stored as low priority; never carries a revision
+                                # attestation, so it cannot supersede anything.
+                                fact.metadata["ciar_low_priority"] = True
+                                fact.metadata.pop(REVISION_ATTESTATION_KEY, None)
+                                # L2 rejects any fact below its CIAR threshold, so the stored
+                                # score is lifted to that floor; the real score is kept in
+                                # metadata and ciar_low_priority orders the fact last on read.
+                                floor = self._l2_ciar_threshold()
+                                if fact.ciar_score < floor:
+                                    fact.metadata["ciar_raw_score"] = fact.ciar_score
+                                    fact.ciar_score = floor
+                                await self.l2.store(fact)
+                                stats["stored_fact_ids"].append(fact.fact_id)
+                                inc("facts_review_retained")
+                                continue
                             inc("facts_review_only")
                             continue
                         if policy_result["decision"] == "FILTER":
@@ -567,6 +653,10 @@ class PromotionEngine(BaseEngine):
 
                         # Store in L2
                         await self.l2.store(fact)
+                        if replay is not None:
+                            stats["stored_fact_ids"].append(fact.fact_id)
+                            if REVISION_ATTESTATION_KEY in fact.metadata:
+                                inc("facts_revision_admitted")
 
                         if self.telemetry_stream:
                             await self.telemetry_stream.publish(
@@ -591,7 +681,10 @@ class PromotionEngine(BaseEngine):
                         inc("facts_promoted")
 
                 except Exception as e:
-                    logger.error(f"Error processing segment '{segment.topic}': {e}")
+                    if replay is not None:
+                        logger.error("CIAR replay segment failed (%s)", type(e).__name__)
+                    else:
+                        logger.error(f"Error processing segment '{segment.topic}': {e}")
                     inc("errors")
                     continue
             # Ensure at least one fact is promoted even when LLM paths fail
@@ -599,6 +692,8 @@ class PromotionEngine(BaseEngine):
                 self.enable_final_fallback
                 and int(stats.get("facts_promoted", 0)) == 0
                 and int(stats.get("turns_retrieved", 0)) > 0
+                and (replay is None or not stats["errors"])
+                and not rejected_revision_in_last_turn
             ):
                 fallback_fact = Fact(
                     fact_id=f"fallback-{uuid4().hex}",
@@ -617,16 +712,24 @@ class PromotionEngine(BaseEngine):
                     topic_label="General Discussion",
                     topic_segment_id="fallback",
                 )
+                if replay is not None:
+                    replay.bind_fact(fallback_fact, session_id, -1, 0)
                 await self.l2.store(fallback_fact)
+                if replay is not None:
+                    stats["stored_fact_ids"].append(fallback_fact.fact_id)
                 inc("facts_extracted")
                 inc("facts_promoted")
 
             return stats
 
         except Exception as e:
-            logger.error(f"Error in batch promotion for session {session_id}: {e}")
+            if replay is not None:
+                logger.error("CIAR replay batch failed (%s)", type(e).__name__)
+                stats["last_error"] = type(e).__name__
+            else:
+                logger.error(f"Error in batch promotion for session {session_id}: {e}")
+                stats["last_error"] = str(e)
             inc("errors")
-            stats["last_error"] = str(e)
             return stats
 
     async def _score_segment(self, segment: TopicSegment) -> float:
@@ -772,6 +875,22 @@ class PromotionEngine(BaseEngine):
         if contradiction and contradiction.decision == "SUPPRESS":
             decision = "SUPPRESS"
 
+        fact.metadata.pop(REVISION_ATTESTATION_KEY, None)
+        if (
+            self.contradiction_policy_mode == SCOPED_REVISION_MODE
+            and fact.metadata.get("ciar_replay_key") == fact.fact_id
+            and (revision := ScopedRevision.from_metadata(fact.metadata.get("ciar_revision")))
+        ):
+            if (
+                decision == "STORE"
+                and evidence.decision == "STORE"
+                and original_certainty >= 0.80
+                and fact.source_uri
+            ):
+                fact.metadata[REVISION_ATTESTATION_KEY] = asdict(revision)
+            elif decision == "STORE":
+                decision = "REVIEW_ONLY"
+
         fact.ciar_score = round(stored_ciar, 4)
         segment_inherited = bool(inherited_fields)
         lifetime_class, lifetime_reason = self._classify_lifetime_decision(
@@ -814,6 +933,17 @@ class PromotionEngine(BaseEngine):
             "lifetime_decision_class": lifetime_class,
             "lifetime_decision_reason": lifetime_reason,
         }
+
+    def _retains_review_only(self, fact: Fact, replay: ReplayBatch | None) -> bool:
+        """Whether a REVIEW_ONLY fact should be kept in L2 (configured, replay + bound only).
+
+        SUPPRESS and FILTER are resolved before this is reached, so they are never retained.
+        """
+        return (
+            self.retain_review_only_bound
+            and replay is not None
+            and fact.metadata.get("ciar_binding_status") in {"bound", "bound_uncertain"}
+        )
 
     def _classify_lifetime_decision(
         self,
@@ -866,7 +996,7 @@ class PromotionEngine(BaseEngine):
         session_id: str,
         facts: list[Fact],
     ) -> dict[str, ContradictionAssessment]:
-        if self.contradiction_policy_mode == "off":
+        if self.contradiction_policy_mode in ("off", SCOPED_REVISION_MODE):
             return {}
 
         existing_facts: list[Fact] = []

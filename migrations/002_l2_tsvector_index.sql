@@ -30,10 +30,12 @@ EXECUTE FUNCTION working_memory_content_tsv_trigger();
 CREATE INDEX IF NOT EXISTS idx_working_memory_content_tsv
 ON working_memory USING GIN (content_tsv);
 
--- Create composite index for session + CIAR filtering
+-- This migration precedes the general CIAR metrics migration (003).
+ALTER TABLE working_memory ADD COLUMN IF NOT EXISTS ciar_score FLOAT DEFAULT 0.0;
+
+-- TTL is evaluated at query time; expiry changes without a row update.
 CREATE INDEX IF NOT EXISTS idx_working_memory_session_ciar
-ON working_memory(session_id, ciar_score DESC)
-WHERE ttl_expires_at IS NULL OR ttl_expires_at > NOW();
+ON working_memory(session_id, ciar_score DESC);
 
 -- Add comment for documentation
 COMMENT ON COLUMN working_memory.content_tsv IS 'Full-text search vector using simple config (no stemming) for exact entity matching in supply chain context';

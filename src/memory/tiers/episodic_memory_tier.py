@@ -297,6 +297,18 @@ class EpisodicMemoryTier(BaseTier[Episode]):
             max_similarity = 0.0
             for result in results:
                 payload = self._normalize_search_payload(result)
+                stored_payload = result.get("payload") or result
+                scoped_session = scoped_filters.get("session_id")
+                stored_scope_verified = (
+                    isinstance(scoped_session, str)
+                    and bool(scoped_session)
+                    and scoped_session != "*"
+                    and stored_payload.get("session_id") == scoped_session
+                    and stored_payload.get("project_id") == self.project_id
+                )
+                source_text = stored_payload.get("source_text")
+                if not isinstance(source_text, str) or not stored_scope_verified:
+                    source_text = None
                 time_window_start = self._parse_payload_datetime(payload.get("time_window_start"))
                 time_window_end = self._parse_payload_datetime(
                     payload.get("time_window_end"), time_window_start
@@ -309,6 +321,8 @@ class EpisodicMemoryTier(BaseTier[Episode]):
                     session_id=payload["session_id"],
                     summary=payload["summary"],
                     narrative=payload.get("narrative"),
+                    source_text=source_text,
+                    stored_scope_verified=stored_scope_verified,
                     source_fact_ids=payload.get("source_fact_ids", []),
                     fact_count=payload["fact_count"],
                     time_window_start=time_window_start,
@@ -698,6 +712,8 @@ class EpisodicMemoryTier(BaseTier[Episode]):
             "project_id": episode.project_id or self.project_id,
             "metadata": episode.to_qdrant_payload(),
         }
+        if episode.source_text is not None:
+            payload["source_text"] = episode.source_text
 
         if hasattr(self.qdrant, "upsert"):
             await self.qdrant.upsert(payload)

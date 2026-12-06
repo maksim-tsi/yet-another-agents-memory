@@ -1178,8 +1178,13 @@ class CIARChallengeExperiment:
                 raise
 
     def _configure_environment(self) -> None:
-        os.environ["PHOENIX_COLLECTOR_ENDPOINT"] = self.config.phoenix_endpoint
-        os.environ["PHOENIX_PROJECT_NAME"] = self.config.phoenix_project_name
+        from src.observability.phoenix_m4 import m4_phoenix_requested, m4_phoenix_settings
+
+        project, endpoint = self.config.phoenix_project_name, self.config.phoenix_endpoint
+        if m4_phoenix_requested():
+            project, endpoint = m4_phoenix_settings(project=project, endpoint=endpoint)
+        os.environ["PHOENIX_COLLECTOR_ENDPOINT"] = endpoint
+        os.environ["PHOENIX_PROJECT_NAME"] = project
         os.environ["OPENROUTER_MODEL"] = self.config.model
         os.environ["MAS_MODEL"] = self.config.model
         os.environ["MAS_TOPIC_SEGMENTER_MODEL"] = self.config.model
@@ -1278,8 +1283,12 @@ class CIARChallengeExperiment:
                 raise
 
     async def preflight(self, state: ExperimentState) -> ExperimentState:
-        phoenix_ui = endpoint_ui_base(self.config.phoenix_endpoint)
-        phoenix_check = check_http_reachable(phoenix_ui)
+        from src.observability.phoenix_m4 import check_m4_project, m4_phoenix_requested
+
+        if m4_phoenix_requested():
+            phoenix_check = check_m4_project()
+        else:
+            phoenix_check = check_http_reachable(endpoint_ui_base(self.config.phoenix_endpoint))
         env_keys = ["OPENROUTER_API_KEY", "REDIS_URL", "POSTGRES_URL"]
         env_presence = safe_env_presence(env_keys)
         missing = [key for key, present in env_presence.items() if not present]
@@ -2138,12 +2147,22 @@ async def async_main() -> int:
     args = parse_args()
     if args.skip_provider_health and args.require_provider_health:
         raise ValueError("--skip-provider-health cannot be combined with --require-provider-health")
-    endpoint, access_mode = resolve_phoenix_endpoint(
-        explicit_endpoint=args.phoenix_endpoint,
-        access_mode=args.phoenix_access_mode,
-        allow_localhost_6006=args.allow_localhost_phoenix,
-    )
-    project_name = args.phoenix_project_name or f"ciar-challenge-{utc_stamp()}"
+    from src.observability.phoenix_m4 import m4_phoenix_requested, m4_phoenix_settings
+
+    if m4_phoenix_requested():
+        if args.phoenix_access_mode != "auto":
+            raise ValueError("M4 Phoenix uses the launcher endpoint")
+        project_name, endpoint = m4_phoenix_settings(
+            project=args.phoenix_project_name, endpoint=args.phoenix_endpoint,
+        )
+        access_mode = "env"
+    else:
+        endpoint, access_mode = resolve_phoenix_endpoint(
+            explicit_endpoint=args.phoenix_endpoint,
+            access_mode=args.phoenix_access_mode,
+            allow_localhost_6006=args.allow_localhost_phoenix,
+        )
+        project_name = args.phoenix_project_name or f"ciar-challenge-{utc_stamp()}"
     config = ExperimentConfig(
         run_id=args.run_id,
         output_dir=Path(args.output_dir),

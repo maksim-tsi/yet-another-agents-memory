@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.agents.models import RunTurnRequest
 from src.api import v2_router
 from src.evaluation import agent_wrapper
+from src.observability.phoenix_m4 import m4_phoenix_requested
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,8 @@ def _ensure_api_wall_tracing() -> None:
     try:
         from src.llm.client import ensure_phoenix_instrumentation
     except Exception:  # pragma: no cover - optional import safety
+        if m4_phoenix_requested():
+            raise
         return
     ensure_phoenix_instrumentation()
 
